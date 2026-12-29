@@ -6,23 +6,56 @@ import argparse
 from collections.abc import Mapping, Sequence
 import logging
 from pathlib import Path
+import queue
 import signal
 import sys
+import threading
 
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QApplication
 
 from jarvis.core import (
     DEFAULT_CONFIG,
     SharedAudioStream,
     capture_startup_logs,
+    compute_rms_level,
     load_config,
     play_beep,
     setup_logging,
     shutdown_logging,
 )
-from jarvis.ui import OrbOverlay, OverlayState
+from jarvis.ui import OrbOverlay, OverlayState, configure_opengl_surface_format
 from jarvis.wake import WakeWordWorker, wake_config_from_dict
+
+
+class AudioLevelWorker(QThread):
+    """Subscribes to the shared audio stream and emits normalized mic levels."""
+
+    level_changed = pyqtSignal(float)
+
+    def __init__(self, audio_stream: SharedAudioStream, parent=None) -> None:
+        super().__init__(parent)
+        self._audio_stream = audio_stream
+        self._stop_event = threading.Event()
+
+    def stop(self, timeout_ms: int = 2000) -> None:
+        """Stop monitoring audio levels cleanly."""
+        self._stop_event.set()
+        if self.isRunning():
+            self.wait(timeout_ms)
+
+    def run(self) -> None:
+        self._stop_event.clear()
+        frame_queue = self._audio_stream.subscribe()
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    frame = frame_queue.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                self.level_changed.emit(compute_rms_level(frame))
+        finally:
+            self._audio_stream.unsubscribe(frame_queue)
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -47,6 +80,7 @@ def main(
     configured = False
     audio_stream: SharedAudioStream | None = None
     wake_worker: WakeWordWorker | None = None
+    level_worker: AudioLevelWorker | None = None
 
     try:
         config = load_config(config_path=config_path, env_path=env_path)
@@ -66,6 +100,7 @@ def main(
             return 0
 
         wake_cfg = wake_config_from_dict(config)
+        configure_opengl_surface_format()
         app = QApplication(sys.argv)
         overlay = OrbOverlay(config)
 
@@ -75,6 +110,7 @@ def main(
 
         audio_stream = SharedAudioStream(config)
         wake_worker = WakeWordWorker(audio_stream, config)
+        level_worker = AudioLevelWorker(audio_stream)
 
         def on_wake_detected(model_name: str, score: float) -> None:
             logger.info(
@@ -95,9 +131,12 @@ def main(
         # Communicate with UI strictly through Qt signals.
         wake_worker.wake_detected.connect(on_wake_detected)
         wake_worker.error_occurred.connect(on_wake_error)
+        level_worker.level_changed.connect(overlay.set_audio_level)
 
         def shutdown_workers() -> None:
             hide_timer.stop()
+            if level_worker is not None:
+                level_worker.stop()
             if wake_worker is not None:
                 wake_worker.stop()
             if audio_stream is not None:
@@ -114,6 +153,7 @@ def main(
 
         audio_stream.start()
         wake_worker.start()
+        level_worker.start()
 
         exit_code = app.exec()
         logger.info("%s exiting cleanly.", app_name)
@@ -124,6 +164,8 @@ def main(
         logging.getLogger("jarvis").exception("Unhandled error during Jarvis execution.")
         return 1
     finally:
+        if level_worker is not None:
+            level_worker.stop()
         if wake_worker is not None:
             wake_worker.stop()
         if audio_stream is not None:

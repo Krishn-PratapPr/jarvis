@@ -1,11 +1,13 @@
-"""Demo script that cycles the Jarvis overlay through all visual states."""
+"""Demo script that cycles the Jarvis 3D orb overlay through all visual states."""
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import math
 import signal
 import sys
+import time
 
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication
@@ -17,12 +19,12 @@ from jarvis.core import (
     setup_logging,
     shutdown_logging,
 )
-from jarvis.ui import OrbOverlay, OverlayState
+from jarvis.ui import OrbOverlay, OverlayState, configure_opengl_surface_format
 
 DEMO_SEQUENCE: tuple[tuple[OverlayState, int], ...] = (
-    (OverlayState.LISTENING, 3000),
-    (OverlayState.THINKING, 3000),
-    (OverlayState.SPEAKING, 3000),
+    (OverlayState.LISTENING, 3500),
+    (OverlayState.THINKING, 3500),
+    (OverlayState.SPEAKING, 3500),
     (OverlayState.HIDDEN, 1500),
 )
 
@@ -41,16 +43,34 @@ def run_demo(cycles: int = 0) -> int:
         logger = setup_logging(config, replay_records=startup_records)
         configured = True
 
+        configure_opengl_surface_format()
         app = QApplication(sys.argv)
         overlay = OrbOverlay(config)
 
         step_index = 0
         completed_cycles = 0
+        demo_start = time.monotonic()
+
+        # Feed simulated microphone level bursts during the listening phase
+        audio_sim_timer = QTimer(overlay)
+        audio_sim_timer.setInterval(40)
+
+        def update_simulated_mic() -> None:
+            if overlay.state == OverlayState.LISTENING:
+                t = time.monotonic() - demo_start
+                burst = max(0.0, math.sin(t * 5.2)) * (0.45 + 0.55 * abs(math.sin(t * 11.7)))
+                overlay.set_audio_level(burst)
+            else:
+                overlay.set_audio_level(0.0)
+
+        audio_sim_timer.timeout.connect(update_simulated_mic)
+        audio_sim_timer.start()
 
         def advance_state() -> None:
             nonlocal step_index, completed_cycles
             if cycles > 0 and completed_cycles >= cycles:
                 logger.info("Overlay demo finished %d cycle(s); exiting.", cycles)
+                audio_sim_timer.stop()
                 overlay.close()
                 app.quit()
                 return
@@ -66,14 +86,13 @@ def run_demo(cycles: int = 0) -> int:
 
             QTimer.singleShot(duration_ms, advance_state)
 
-        # Allow Ctrl+C in terminal to quit Qt's event loop cleanly on Windows.
         signal.signal(signal.SIGINT, lambda *_args: app.quit())
         sigint_pump = QTimer()
         sigint_pump.setInterval(200)
         sigint_pump.timeout.connect(lambda: None)
         sigint_pump.start()
 
-        logger.info("Starting Jarvis overlay demo (cycles=%s).", cycles or "infinite")
+        logger.info("Starting Jarvis 3D overlay demo (cycles=%s).", cycles or "infinite")
         QTimer.singleShot(0, advance_state)
         return app.exec()
     except Exception:
@@ -88,7 +107,7 @@ def run_demo(cycles: int = 0) -> int:
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Jarvis Phase 1 overlay demo.")
+    parser = argparse.ArgumentParser(description="Jarvis Phase 2.5 3D overlay demo.")
     parser.add_argument(
         "--cycles",
         type=int,

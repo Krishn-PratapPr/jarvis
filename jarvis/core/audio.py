@@ -17,6 +17,15 @@ from jarvis.core.config import DEFAULT_CONFIG
 logger = logging.getLogger(__name__)
 
 
+def compute_rms_level(frame: np.ndarray) -> float:
+    """Return a perceptual normalized microphone level in ``[0.0, 1.0]``."""
+    arr = np.asarray(frame, dtype=np.float32)
+    if arr.size == 0:
+        return 0.0
+    rms = float(np.sqrt(np.mean(np.square(arr / 32768.0))))
+    return float(min(1.0, max(0.0, (rms * 6.5) ** 0.75)))
+
+
 @dataclass(frozen=True, slots=True)
 class AudioConfig:
     """Validated microphone capture settings."""

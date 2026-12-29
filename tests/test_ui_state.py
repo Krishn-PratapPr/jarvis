@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
+from jarvis.core.audio import compute_rms_level
 from jarvis.core.config import DEFAULT_CONFIG
 from jarvis.ui.state import (
     OverlayAnimator,
     OverlayState,
     ScreenRect,
     compute_bottom_center_position,
+    hex_to_rgb_float,
+    lerp_rgb,
     ui_config_from_dict,
 )
 
@@ -24,7 +28,12 @@ def test_overlay_state_parse_accepts_case_insensitive_and_enum() -> None:
         OverlayState.parse("sleeping")
 
 
-def test_ui_config_from_dict_merges_and_sanitizes_invalid_values() -> None:
+def test_ui_config_from_dict_defaults_480_and_sanitizes_invalid_values() -> None:
+    default_cfg = ui_config_from_dict(None)
+    assert default_cfg.window_size == 480
+    assert default_cfg.appear_duration_ms == 400
+    assert default_cfg.use_opengl is True
+
     cfg = ui_config_from_dict(
         {
             "ui": {
@@ -33,6 +42,7 @@ def test_ui_config_from_dict_merges_and_sanitizes_invalid_values() -> None:
                 "fps": 60,
                 "fade_duration_ms": -100,
                 "orb_radius": 999,
+                "use_opengl": False,
                 "colors": {
                     "listening": "#112233",
                     "thinking": "not-a-hex",
@@ -47,6 +57,7 @@ def test_ui_config_from_dict_merges_and_sanitizes_invalid_values() -> None:
     assert cfg.frame_interval_ms == 17
     assert cfg.fade_duration_ms == DEFAULT_CONFIG["ui"]["fade_duration_ms"]
     assert cfg.orb_radius == 80  # clamped to window_size // 3
+    assert cfg.use_opengl is False
     assert cfg.colors.listening == "#112233"
     assert cfg.colors.thinking == DEFAULT_CONFIG["ui"]["colors"]["thinking"]
 
@@ -55,24 +66,24 @@ def test_compute_bottom_center_position_across_dpi_and_monitors() -> None:
     # Standard 1920x1080 with taskbar reducing available height to 1032
     x, y = compute_bottom_center_position(
         ScreenRect(x=0, y=0, width=1920, height=1032),
-        window_size=180,
-        bottom_margin=36,
+        window_size=480,
+        bottom_margin=12,
     )
-    assert (x, y) == (870, 816)
+    assert (x, y) == (720, 540)
 
     # 4K screen at 150% DPI scaling -> logical 2560x1400 on secondary monitor at x=1920
     x_hidpi, y_hidpi = compute_bottom_center_position(
         ScreenRect(x=1920, y=0, width=2560, height=1400),
-        window_size=180,
-        bottom_margin=36,
+        window_size=480,
+        bottom_margin=12,
     )
-    assert (x_hidpi, y_hidpi) == (1920 + (2560 - 180) // 2, 1400 - 180 - 36)
+    assert (x_hidpi, y_hidpi) == (1920 + (2560 - 480) // 2, 1400 - 480 - 12)
 
     # Small screen clamp
     x_small, y_small = compute_bottom_center_position(
         ScreenRect(x=10, y=20, width=100, height=100),
-        window_size=180,
-        bottom_margin=36,
+        window_size=480,
+        bottom_margin=12,
     )
     assert (x_small, y_small) == (10, 20)
 
@@ -111,22 +122,72 @@ def test_animator_fades_in_and_out_smoothly_at_60_fps() -> None:
     assert end_fade.state is OverlayState.HIDDEN
 
 
-def test_animator_state_specific_motion_parameters() -> None:
-    animator = OverlayAnimator(fade_duration_ms=100)
-
+def test_appear_growth_light_burst_and_hide_collapse() -> None:
+    animator = OverlayAnimator(appear_duration_ms=400, hide_duration_ms=300)
     animator.set_state(OverlayState.LISTENING)
-    listening_frame = animator.step(0.1)
-    assert len(listening_frame.pulse_rings) == 2
-    assert listening_frame.wave_rings == ()
 
+    early = animator.step(0.05)  # t = 50 ms
+    for _ in range(3):
+        mid = animator.step(0.05)  # t = 200 ms
+    for _ in range(5):
+        settled = animator.step(0.05)  # t = 450 ms (> 400 ms appear)
+
+    assert early.orb_scale < mid.orb_scale < settled.orb_scale
+    assert mid.burst > 0.4
+    assert settled.burst == pytest.approx(0.0, abs=1e-6)
+
+    animator.set_state(OverlayState.HIDDEN)
+    collapsing = animator.step(0.1)
+    assert collapsing.orb_scale < settled.orb_scale
+    assert collapsing.opacity < 1.0
+
+
+def test_animator_audio_reactivity_thinking_violet_shift_and_speaking_waves() -> None:
+    animator = OverlayAnimator(appear_duration_ms=100, hide_duration_ms=100)
+    animator.set_state(OverlayState.LISTENING)
+    for _ in range(10):
+        quiet = animator.step(0.02)
+
+    animator.set_audio_level(0.95)
+    loud = animator.step(0.05)
+    assert loud.energy_level > quiet.energy_level
+    assert loud.orb_scale > quiet.orb_scale
+
+    # Measure quiet listening ring angular rate over dt=0.1
+    animator.set_audio_level(0.0)
+    for _ in range(10):
+        quiet_settled = animator.step(0.05)
+    quiet_next = animator.step(0.1)
+    listen_rate = quiet_next.ring_phase - quiet_settled.ring_phase
+
+    # Shift to thinking: color moves toward violet and rings spin faster
     animator.set_state(OverlayState.THINKING)
-    t1 = animator.step(0.1)
-    t2 = animator.step(0.1)
-    assert t1.rotation_deg != t2.rotation_deg
-    assert t2.pulse_rings == ()
-    assert t2.wave_rings == ()
+    for _ in range(12):
+        think_prev = animator.step(0.05)
+    think_next = animator.step(0.1)
+    think_rate = think_next.ring_phase - think_prev.ring_phase
 
+    violet_rgb = hex_to_rgb_float("#8B5CF6")
+    assert think_next.thinking_mix > 0.7
+    assert think_next.primary_rgb[0] > quiet.primary_rgb[0]
+    assert abs(think_next.primary_rgb[0] - violet_rgb[0]) < 0.25
+    assert think_rate > listen_rate * 1.5
+
+    # Speaking produces simulated rhythmic wave level
     animator.set_state(OverlayState.SPEAKING)
-    speaking_frame = animator.step(0.1)
-    assert len(speaking_frame.wave_rings) == 3
-    assert speaking_frame.pulse_rings == ()
+    speaking_frames = [animator.step(0.05) for _ in range(8)]
+    assert any(f.energy_level != speaking_frames[0].energy_level for f in speaking_frames)
+    assert len(speaking_frames[-1].wave_rings) == 3
+
+
+def test_color_helpers_and_compute_rms_level() -> None:
+    assert hex_to_rgb_float("#FF0080") == pytest.approx((1.0, 0.0, 128 / 255.0))
+    assert lerp_rgb((0.0, 0.0, 0.0), (1.0, 0.5, 0.25), 0.5) == pytest.approx(
+        (0.5, 0.25, 0.125)
+    )
+
+    assert compute_rms_level(np.array([], dtype=np.int16)) == 0.0
+    assert compute_rms_level(np.zeros(1280, dtype=np.int16)) == 0.0
+    loud_frame = np.full(1280, 16000, dtype=np.int16)
+    quiet_frame = np.full(1280, 500, dtype=np.int16)
+    assert 0.0 < compute_rms_level(quiet_frame) < compute_rms_level(loud_frame) <= 1.0

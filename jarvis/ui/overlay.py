@@ -1,25 +1,17 @@
-"""PyQt6 frameless transparent glowing orb overlay for Jarvis."""
+"""Frameless, transparent, always-on-top Jarvis orb overlay container."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 import logging
-import math
 from typing import Any
 
-from PyQt6.QtCore import QElapsedTimer, QPointF, QRectF, Qt, QTimer
-from PyQt6.QtGui import (
-    QColor,
-    QConicalGradient,
-    QGuiApplication,
-    QPainter,
-    QPainterPath,
-    QPaintEvent,
-    QPen,
-    QRadialGradient,
-)
-from PyQt6.QtWidgets import QWidget
+from PyQt6.QtCore import QElapsedTimer, Qt, QTimer, pyqtSlot
+from PyQt6.QtGui import QGuiApplication
+from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
+from jarvis.ui.fallback_orb import FallbackOrbWidget
+from jarvis.ui.gl_orb import GLOrbWidget
 from jarvis.ui.state import (
     OrbFrame,
     OverlayAnimator,
@@ -33,15 +25,8 @@ from jarvis.ui.state import (
 logger = logging.getLogger(__name__)
 
 
-def _color_with_alpha(hex_color: str, alpha_01: float) -> QColor:
-    """Return a ``QColor`` with normalized alpha in ``[0.0, 1.0]``."""
-    color = QColor(hex_color)
-    color.setAlphaF(max(0.0, min(1.0, alpha_01)))
-    return color
-
-
 class OrbOverlay(QWidget):
-    """Frameless, transparent, always-on-top orb indicator at bottom-center."""
+    """Frameless, transparent, always-on-top holographic orb at bottom-center."""
 
     def __init__(
         self,
@@ -50,11 +35,13 @@ class OrbOverlay(QWidget):
     ) -> None:
         super().__init__(parent)
         self._ui_config: UIConfig = ui_config_from_dict(config)
-        self._animator = OverlayAnimator(fade_duration_ms=self._ui_config.fade_duration_ms)
+        self._animator = OverlayAnimator.from_ui_config(self._ui_config)
         self._frame: OrbFrame = self._animator.step(0.0)
         self._connected_screen = None
+        self._using_fallback = False
 
         self._configure_window()
+        self._renderer = self._create_renderer()
         self._setup_timers()
         self.reposition()
 
@@ -73,6 +60,40 @@ class OrbOverlay(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setFixedSize(self._ui_config.window_size, self._ui_config.window_size)
 
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(0)
+
+    def _create_renderer(self) -> GLOrbWidget | FallbackOrbWidget:
+        if self._ui_config.use_opengl:
+            try:
+                gl_widget = GLOrbWidget(self._ui_config, self)
+                gl_widget.opengl_failed.connect(self._switch_to_fallback)
+                self._layout.addWidget(gl_widget)
+                return gl_widget
+            except Exception as exc:
+                logger.exception("Could not create OpenGL orb widget; using fallback: %s", exc)
+
+        self._using_fallback = True
+        fallback = FallbackOrbWidget(self._ui_config, self)
+        self._layout.addWidget(fallback)
+        return fallback
+
+    @pyqtSlot(str)
+    def _switch_to_fallback(self, reason: str) -> None:
+        if self._using_fallback:
+            return
+        self._using_fallback = True
+        logger.error("Switching Jarvis overlay to QPainter fallback orb: %s", reason)
+
+        old_renderer = self._renderer
+        fallback = FallbackOrbWidget(self._ui_config, self)
+        self._layout.removeWidget(old_renderer)
+        old_renderer.deleteLater()
+        self._layout.addWidget(fallback)
+        self._renderer = fallback
+        self._renderer.set_frame(self._frame)
+
     def _setup_timers(self) -> None:
         self._elapsed = QElapsedTimer()
         self._elapsed.start()
@@ -88,8 +109,18 @@ class OrbOverlay(QWidget):
         """Current target state of the overlay."""
         return self._animator.target_state
 
+    @property
+    def using_fallback(self) -> bool:
+        """Whether the 2D QPainter fallback renderer is active."""
+        return self._using_fallback
+
+    @pyqtSlot(float)
+    def set_audio_level(self, level: float) -> None:
+        """Update normalized live microphone level in ``[0.0, 1.0]``."""
+        self._animator.set_audio_level(level)
+
     def set_state(self, state: OverlayState | str) -> None:
-        """Transition smoothly to ``state`` (fading in/out as needed)."""
+        """Transition smoothly to ``state`` (appear burst, state transition, or collapse)."""
         try:
             parsed = OverlayState.parse(state)
         except ValueError as exc:
@@ -165,178 +196,7 @@ class OrbOverlay(QWidget):
                 self.hide()
             return
 
-        self.update()
-
-    def _accent_hex(self, state: OverlayState) -> str:
-        colors = self._ui_config.colors
-        if state == OverlayState.THINKING:
-            return colors.thinking
-        if state == OverlayState.SPEAKING:
-            return colors.speaking
-        return colors.listening
-
-    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 (Qt override)
-        _ = event
-        frame = self._frame
-        if not frame.visible or frame.opacity <= 0.0:
-            return
-
-        painter = QPainter(self)
-        try:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setOpacity(frame.opacity)
-
-            center = QPointF(self.width() / 2.0, self.height() / 2.0)
-            base_radius = float(self._ui_config.orb_radius)
-            orb_radius = base_radius * frame.orb_scale
-            accent_hex = self._accent_hex(frame.state)
-
-            self._draw_ambient_glow(painter, center, orb_radius, accent_hex, frame.glow_strength)
-
-            if frame.state == OverlayState.LISTENING:
-                self._draw_listening_pulses(painter, center, base_radius, accent_hex, frame)
-            elif frame.state == OverlayState.THINKING:
-                self._draw_thinking_orbit(painter, center, orb_radius, accent_hex, frame)
-            elif frame.state == OverlayState.SPEAKING:
-                self._draw_speaking_waves(painter, center, base_radius, accent_hex, frame)
-
-            self._draw_orb_core(painter, center, orb_radius, accent_hex)
-        except Exception:
-            logger.exception("Error while painting Jarvis overlay.")
-        finally:
-            if painter.isActive():
-                painter.end()
-
-    def _draw_ambient_glow(
-        self,
-        painter: QPainter,
-        center: QPointF,
-        orb_radius: float,
-        accent_hex: str,
-        glow_strength: float,
-    ) -> None:
-        halo_radius = orb_radius * 2.35
-        gradient = QRadialGradient(center, halo_radius)
-        gradient.setColorAt(0.0, _color_with_alpha(accent_hex, 0.45 * glow_strength))
-        gradient.setColorAt(0.45, _color_with_alpha(accent_hex, 0.18 * glow_strength))
-        gradient.setColorAt(1.0, _color_with_alpha(accent_hex, 0.0))
-
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(gradient)
-        painter.drawEllipse(center, halo_radius, halo_radius)
-
-    def _draw_listening_pulses(
-        self,
-        painter: QPainter,
-        center: QPointF,
-        base_radius: float,
-        accent_hex: str,
-        frame: OrbFrame,
-    ) -> None:
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        for radius_factor, alpha in frame.pulse_rings:
-            radius = base_radius * radius_factor
-            pen = QPen(_color_with_alpha(accent_hex, alpha), 2.2)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            painter.setPen(pen)
-            painter.drawEllipse(center, radius, radius)
-
-    def _draw_thinking_orbit(
-        self,
-        painter: QPainter,
-        center: QPointF,
-        orb_radius: float,
-        accent_hex: str,
-        frame: OrbFrame,
-    ) -> None:
-        orbit_radius = orb_radius * 1.48
-        rect = QRectF(
-            center.x() - orbit_radius,
-            center.y() - orbit_radius,
-            orbit_radius * 2.0,
-            orbit_radius * 2.0,
-        )
-
-        conical = QConicalGradient(center, -frame.rotation_deg)
-        conical.setColorAt(0.0, _color_with_alpha(self._ui_config.colors.core, 0.95))
-        conical.setColorAt(0.25, _color_with_alpha(accent_hex, 0.85))
-        conical.setColorAt(0.65, _color_with_alpha(accent_hex, 0.08))
-        conical.setColorAt(1.0, _color_with_alpha(self._ui_config.colors.core, 0.95))
-
-        pen = QPen(conical, 3.2)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        start_16 = round(-frame.rotation_deg * 16)
-        painter.drawArc(rect, start_16, 125 * 16)
-        painter.drawArc(rect, start_16 + 180 * 16, 125 * 16)
-
-        inner_radius = orb_radius * 1.24
-        inner_rect = QRectF(
-            center.x() - inner_radius,
-            center.y() - inner_radius,
-            inner_radius * 2.0,
-            inner_radius * 2.0,
-        )
-        inner_pen = QPen(_color_with_alpha(accent_hex, 0.55), 1.8)
-        inner_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setPen(inner_pen)
-        reverse_16 = round((frame.rotation_deg * 1.4) * 16)
-        painter.drawArc(inner_rect, reverse_16, 85 * 16)
-
-    def _draw_speaking_waves(
-        self,
-        painter: QPainter,
-        center: QPointF,
-        base_radius: float,
-        accent_hex: str,
-        frame: OrbFrame,
-    ) -> None:
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        points_count = 72
-        phase_rad = math.radians(frame.rotation_deg * 2.0)
-
-        for idx, (radius_factor, alpha, modulation) in enumerate(frame.wave_rings):
-            ring_radius = base_radius * radius_factor
-            amplitude = base_radius * (0.055 + 0.045 * modulation)
-            freq = 4 + idx * 2
-
-            path = QPainterPath()
-            for step in range(points_count + 1):
-                theta = (2.0 * math.pi * step) / points_count
-                ripple = amplitude * math.sin(freq * theta + phase_rad * (1.0 + 0.3 * idx))
-                r = ring_radius + ripple
-                px = center.x() + r * math.cos(theta)
-                py = center.y() + r * math.sin(theta)
-                if step == 0:
-                    path.moveTo(px, py)
-                else:
-                    path.lineTo(px, py)
-            path.closeSubpath()
-
-            pen = QPen(_color_with_alpha(accent_hex, alpha), 2.0)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            painter.setPen(pen)
-            painter.drawPath(path)
-
-    def _draw_orb_core(
-        self,
-        painter: QPainter,
-        center: QPointF,
-        orb_radius: float,
-        accent_hex: str,
-    ) -> None:
-        focal = QPointF(center.x() - orb_radius * 0.28, center.y() - orb_radius * 0.28)
-        gradient = QRadialGradient(center, orb_radius, focal)
-        gradient.setColorAt(0.0, _color_with_alpha(self._ui_config.colors.core, 0.98))
-        gradient.setColorAt(0.45, _color_with_alpha(accent_hex, 0.92))
-        gradient.setColorAt(0.88, _color_with_alpha(accent_hex, 0.72))
-        gradient.setColorAt(1.0, _color_with_alpha(accent_hex, 0.0))
-
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(gradient)
-        painter.drawEllipse(center, orb_radius, orb_radius)
+        self._renderer.set_frame(self._frame)
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt override)
         if self._timer.isActive():
