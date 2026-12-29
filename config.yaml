@@ -7,3 +7,31 @@ logging:
   file: logs/jarvis.log
   max_bytes: 1048576
   backup_count: 3
+
+ui:
+  window_size: 180
+  bottom_margin: 36
+  fps: 60
+  fade_duration_ms: 250
+  orb_radius: 34
+  colors:
+    listening: "#38BDF8"
+    thinking: "#A855F7"
+    speaking: "#22D3EE"
+    core: "#E0F2FE"
+
+audio:
+  sample_rate: 16000
+  channels: 1
+  frame_samples: 1280
+  device: null
+
+wake:
+  model: hey_jarvis
+  custom_model_path: models/hello_jarvis.onnx
+  inference_framework: onnx
+  threshold: 0.5
+  cooldown_seconds: 2.0
+  beep_frequency: 880
+  beep_duration_ms: 140
+  listening_display_ms: 3000
