@@ -1,0 +1,9 @@
+app:
+  name: Jarvis
+  version: "0.1.0"
+
+logging:
+  level: INFO
+  file: logs/jarvis.log
+  max_bytes: 1048576
+  backup_count: 3
